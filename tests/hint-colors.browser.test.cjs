@@ -40,12 +40,12 @@ function installClient(initialUser) {
   };
   window.__sharedUrls = [];
   window.open = url => { window.__sharedUrls.push(url); return {}; };
-  window.alert = () => {};
+  window.alert = message => { window.__alert = message; };
   window.__copied = '';
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.__copied = text; } } });
 }
 
-test('hint colors in the browser', async t => {
+test('Gödle in the browser', async t => {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
@@ -92,8 +92,8 @@ test('hint colors in the browser', async t => {
     }
     throw new Error(`Unexpected backend table: ${table}`);
   };
-  const open = async (user, viewport = { width: 1100, height: 900 }) => {
-    const context = await browser.newContext({ viewport, colorScheme: 'dark' });
+  const open = async (user, viewport = { width: 1100, height: 900 }, options = {}) => {
+    const context = await browser.newContext({ viewport, colorScheme: 'dark', ...options });
     await context.exposeFunction('__backend', backend);
     await context.addInitScript(installClient, user);
     await context.route('**/*', route => {
@@ -238,5 +238,120 @@ test('hint colors in the browser', async t => {
     assert.equal(await page.locator('#hint-color-status').innerText(), '');
     await context.close();
   });
+  await t.test('menu toggle does not overlap the account or streak across breakpoints', async t => {
+    const { page, context } = await open('long-player-name-for-layout');
+    t.after(() => context.close());
+    await page.locator('#streak').filter({ hasText: /0-days streak/ }).waitFor();
+    for (const width of [320, 390, 600, 601, 768, 960, 961, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      assert.ok(await page.evaluate(() => {
+        const menu = document.querySelector('#menu-toggle').getBoundingClientRect();
+        return [...document.querySelectorAll('#user-info, #streak')].every(element => {
+          const rect = element.getBoundingClientRect();
+          return menu.right <= rect.left || menu.left >= rect.right || menu.bottom <= rect.top || menu.top >= rect.bottom;
+        });
+      }), `Menu overlaps account or streak at ${width}px`);
+    }
+  });
+
+  for (const mobile of [false, true]) {
+    const viewport = mobile ? { width: 320, height: 640 } : { width: 1440, height: 960 };
+    await t.test(`keyboard play, hint, loss, retry and win at ${viewport.width}px`, async t => {
+      const { context, page } = await open(null, viewport, {
+        isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'light' : 'dark', reducedMotion: 'reduce'
+      });
+      t.after(() => context.close());
+      await page.evaluate(() => {
+        window.__scrolls = {};
+        const scroll = Element.prototype.scrollIntoView;
+        Element.prototype.scrollIntoView = function (options) {
+          window.__scrolls[this.id || 'cell'] = options?.behavior;
+          return scroll.call(this, options);
+        };
+      });
+      const { answers, hint } = await page.evaluate(() => ({
+        answers: correctAnswers.map(row => row.join('')), hint: hintText
+      }));
+      const submit = page.locator('#submit');
+      const cells = page.locator('.cell.active');
+      const checkWidth = async () => {
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width);
+      };
+      const checkFocus = async locator => {
+        assert.ok(await locator.evaluate(el => el.matches(':focus-visible') && parseFloat(getComputedStyle(el).outlineWidth) > 0));
+      };
+      const enterRow = async digits => {
+        assert.equal(await cells.count(), digits.length);
+        await page.keyboard.type(digits);
+        await page.keyboard.press('Enter');
+      };
+      await checkWidth();
+      await page.keyboard.press('Tab');
+      await checkFocus(page.locator('#menu-toggle'));
+      await page.keyboard.press('Enter');
+      assert.equal(await page.locator('#side-menu').getAttribute('aria-hidden'), 'false');
+      await page.keyboard.press('Escape');
+      await checkFocus(page.locator('#menu-toggle'));
+      await page.keyboard.press('Tab');
+      await checkFocus(submit);
+      await page.keyboard.press('Enter');
+      await checkFocus(cells.first());
+      await page.keyboard.press('Enter');
+      assert.equal(await page.evaluate(() => window.__alert), 'Please complete this guess.');
+      assert.equal(await cells.count(), 1);
+      assert.equal(await page.locator('#hint-button').isVisible(), false);
+      await enterRow(answers[0]);
+      for (const key of ['ArrowLeft', 'Backspace', 'Delete']) {
+        await page.keyboard.press('ArrowRight');
+        await checkFocus(cells.last());
+        await page.keyboard.press(key);
+        await checkFocus(cells.first());
+      }
+      await page.keyboard.press(answers[1][0]);
+      await checkFocus(cells.last());
+      await page.keyboard.press(answers[1][1]);
+      await page.keyboard.press('Enter');
+      await enterRow(answers[2]);
+      await enterRow(answers[3]);
+      await checkFocus(page.locator('.final-code .cell').first());
+      await checkWidth();
+      await page.locator('#hint-button').click();
+      assert.equal(await page.locator('#hint').innerText(), hint);
+      assert.ok(await page.locator('#hint-button').isDisabled());
+      assert.deepEqual(await page.evaluate(() => window.__scrolls), { cell: 'instant', hint: 'instant' });
+      assert.deepEqual(await page.evaluate(() => document.getAnimations().map(a => a.animationName || a.transitionProperty)), []);
+      await cells.first().focus();
+      const code = answers[4];
+      await enterRow((Number(code[0]) + 1) % 10 + code.slice(1));
+      await page.getByRole('button', { name: 'Retry Puzzle' }).waitFor();
+      assert.match(await page.locator('#game-over').innerText(), /Incorrect/);
+      assert.equal(await page.locator('#share-results').isVisible(), false);
+      assert.equal(await page.locator('#stars').innerText(), '');
+      await checkWidth();
+
+      // Change only the browser's clock to exercise both sides of the bonus threshold.
+      await page.clock.install();
+      await page.clock.pauseAt(new Date(Date.now() + 5000));
+      await submit.click();
+      assert.equal(await page.locator('#hint').isVisible(), false);
+      assert.equal(await page.locator('#difficulty-meter').isVisible(), false);
+      assert.match(await page.locator('#timer').innerText(), /0:00$/);
+      await page.clock.fastForward((mobile ? 61 : 60) * 1000);
+      const time = mobile ? '1:01' : '1:00';
+      const stars = mobile ? 4 : 5;
+      await page.getByText(`Time: ${time}`).waitFor();
+      for (const digits of answers) await enterRow(digits);
+      await page.locator('#share-results').waitFor();
+      await page.clock.fastForward(3000);
+      assert.ok((await page.locator('#timer').innerText()).endsWith(time));
+      assert.ok((await page.locator('#game-over').innerText()).endsWith(`cracked the code in ${time}`));
+      assert.equal(await page.locator('#stars').innerText(), `⭐ Stars: ${stars}`);
+      await page.locator('.share-button.copy').click();
+      const result = await page.evaluate(() => window.__copied);
+      assert.ok(result.includes(`solved it in ${time} with ${stars} stars!`));
+      assert.deepEqual(result.split('\n').slice(1, 6).map(line => [...line].length), [1, 2, 3, 4, 0]);
+      await checkWidth();
+    });
+  }
   assert.deepEqual(errors, []);
 });
